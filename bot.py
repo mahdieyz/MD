@@ -16,6 +16,7 @@ from telegram import (
     MenuButtonCommands,
 )
 from telegram.constants import ParseMode
+from telegram import InputMediaPhoto, InputMediaVideo
 from telegram.ext import (
     Application,
     CommandHandler,
@@ -300,19 +301,53 @@ def build_menu_kb(parent_id, user_id, page=0):
     return build_menu_kb_from_items(page_items, parent_id, user_id, page, total_pages), page, total_pages
 
 
+async def _send_single_media(context, chat_id, ftype, file_id, note):
+    if ftype == "photo":
+        await send_photo(context, chat_id, file_id, caption=note or None)
+    else:
+        await send_video(context, chat_id, file_id, caption=note or None)
+
+
+async def _flush_media_batch(context, chat_id, batch):
+    # batch: list of (ftype, file_id, note). Albums hold 2-10 items.
+    for i in range(0, len(batch), 10):
+        chunk = batch[i:i + 10]
+        if len(chunk) == 1:
+            ftype, file_id, note = chunk[0]
+            await _send_single_media(context, chat_id, ftype, file_id, note)
+            continue
+        media = []
+        for ftype, file_id, note in chunk:
+            cls = InputMediaPhoto if ftype == "photo" else InputMediaVideo
+            media.append(cls(file_id, caption=note or None))
+        try:
+            msgs = await context.bot.send_media_group(chat_id, media=media)
+            for m in msgs:
+                track_message(context, m.message_id)
+        except Exception as e:
+            logging.getLogger(__name__).warning("send_media_group failed (%s); sending one by one", e)
+            for ftype, file_id, note in chunk:
+                await _send_single_media(context, chat_id, ftype, file_id, note)
+
+
 async def _send_section_items(context, chat_id, button_id):
     items = db.get_catalogs(button_id)
+    batch = []
     for item in items:
         ftype = item["file_type"]
         note = item["note"] or ""
-        if ftype == "photo":
-            await send_photo(context, chat_id, item["file_id"], caption=note or None)
-        elif ftype == "video":
-            await send_video(context, chat_id, item["file_id"], caption=note or None)
-        elif ftype == "document":
+        if ftype in ("photo", "video"):
+            batch.append((ftype, item["file_id"], note))
+            continue
+        if batch:
+            await _flush_media_batch(context, chat_id, batch)
+            batch = []
+        if ftype == "document":
             await send_document(context, chat_id, item["file_id"], caption=note or None)
         else:
             await send_text(context, chat_id, note or item["file_name"] or "")
+    if batch:
+        await _flush_media_batch(context, chat_id, batch)
 
 
 async def show_menu(context, chat_id, parent_id, user_id, page=0):
