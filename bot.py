@@ -152,6 +152,13 @@ def get_contact_phone() -> str:
     return db.get_setting(CONTACT_PHONE_KEY) or CONTACT_PHONE_DEFAULT
 
 
+ALBUM_MODE_KEY = "album_mode"
+
+
+def is_album_mode() -> bool:
+    return db.get_setting(ALBUM_MODE_KEY) != "0"
+
+
 def get_submenu_text() -> str:
     val = db.get_setting(SUBMENU_TEXT_KEY)
     return val if val else SUBMENU_PLACEHOLDER
@@ -310,16 +317,22 @@ async def _send_single_media(context, chat_id, ftype, file_id, note):
 
 async def _flush_media_batch(context, chat_id, batch):
     # batch: list of (ftype, file_id, note). Albums hold 2-10 items.
+    if not is_album_mode():
+        for ftype, file_id, note in batch:
+            await _send_single_media(context, chat_id, ftype, file_id, note)
+        return
     for i in range(0, len(batch), 10):
         chunk = batch[i:i + 10]
         if len(chunk) == 1:
             ftype, file_id, note = chunk[0]
             await _send_single_media(context, chat_id, ftype, file_id, note)
             continue
+        notes = [n for _, _, n in chunk if n]
+        shared = "\n\n".join(dict.fromkeys(notes))[:1024] or None
         media = []
-        for ftype, file_id, note in chunk:
+        for idx, (ftype, file_id, note) in enumerate(chunk):
             cls = InputMediaPhoto if ftype == "photo" else InputMediaVideo
-            media.append(cls(file_id, caption=note or None))
+            media.append(cls(file_id, caption=shared if idx == 0 else None))
         try:
             msgs = await context.bot.send_media_group(chat_id, media=media)
             for m in msgs:
@@ -633,7 +646,8 @@ async def admin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 def admin_home_text() -> str:
     glass = "فعال ✅" if is_glass_mode() else "غیرفعال ❌"
-    return f"🔧 پنل مدیریت\n\nحالت شیشه‌ای (دکمه‌های شناور): {glass}"
+    album = "روشن ✅" if is_album_mode() else "خاموش ❌"
+    return f"🔧 پنل مدیریت\n\nحالت شیشه‌ای (دکمه‌های شناور): {glass}\nارسال آلبومی عکس/ویدیو: {album}"
 
 
 def admin_home_kb() -> InlineKeyboardMarkup:
@@ -641,6 +655,7 @@ def admin_home_kb() -> InlineKeyboardMarkup:
     rows = [
         [InlineKeyboardButton("🌳 مدیریت منو", callback_data="admtree_0")],
         [InlineKeyboardButton(glass_label, callback_data="admtoggleglass")],
+        [InlineKeyboardButton("🖼 آلبوم: روشن ✅ (برای خاموش کردن بزنید)" if is_album_mode() else "🖼 آلبوم: خاموش ❌ (برای روشن کردن بزنید)", callback_data="admtogglealbum")],
         [InlineKeyboardButton("👋 پیام خوش‌آمدگویی", callback_data="admwelcome")],
         [InlineKeyboardButton("🏠 متن سربرگ منوی اصلی", callback_data="admmenutext")],
         [InlineKeyboardButton("📂 متن سربرگ زیرمنوها", callback_data="admsubmenutext")],
@@ -699,9 +714,11 @@ async def _show_file_list(query, button_id):
     rows = []
     for item in items:
         rows.append([
-            InlineKeyboardButton(_item_label(item), callback_data="noop"),
+            InlineKeyboardButton(_item_label(item), callback_data=f"itmo_{item['id']}"),
             InlineKeyboardButton("🗑️", callback_data=f"admdelfile_{item['id']}"),
         ])
+    if items:
+        rows.append([InlineKeyboardButton("👁 پیش‌نمایش بخش", callback_data=f"itmpvs_{button_id}")])
     rows.append([InlineKeyboardButton("➕ افزودن محتوا", callback_data=f"admaddcontent_{button_id}")])
     rows.append([InlineKeyboardButton("🔙 بازگشت", callback_data=f"admtree_{button_id}")])
     text = "📄 محتوای این بخش:" if items else "📄 این بخش هنوز محتوایی ندارد."
@@ -1245,6 +1262,238 @@ async def conv_fallback_text(update: Update, context: ContextTypes.DEFAULT_TYPE)
     return ConversationHandler.END
 
 
+# ---------------------------------------------------------------------------
+# Content item manager: card, edit, reorder, move/copy, preview
+# ---------------------------------------------------------------------------
+EDIT_ITEM = 1001
+
+_ITEM_TYPE_LABELS = {"photo": "🖼 عکس", "video": "🎬 ویدیو", "document": "📎 فایل", "text": "📝 متن"}
+
+
+def _section_path(button_id) -> str:
+    if not button_id:
+        return "🏠 منوی اصلی"
+    names = []
+    cur = button_id
+    for _ in range(12):
+        btn = db.get_button(cur)
+        if not btn:
+            break
+        names.append(strip_color(btn["title"]))
+        cur = btn["parent_id"]
+        if not cur:
+            break
+    return " / ".join(reversed(names)) or "🏠 منوی اصلی"
+
+
+def _item_card(item_id, prefix=""):
+    item = db.get_catalog_by_id(item_id)
+    if not item:
+        return None, None
+    bid = item["button_id"]
+    siblings = db.get_catalogs(bid)
+    pos = 0
+    for i, s in enumerate(siblings, 1):
+        if s["id"] == item_id:
+            pos = i
+            break
+    note = item["note"] or ""
+    lines = [
+        f"{prefix}📄 مورد {pos} از {len(siblings)}",
+        "نوع: " + _ITEM_TYPE_LABELS.get(item["file_type"], str(item["file_type"])),
+    ]
+    if item["file_name"]:
+        lines.append("نام فایل: " + str(item["file_name"]))
+    lines.append("بخش: " + _section_path(bid))
+    lines.append("")
+    if note:
+        lines.append(note[:600] + ("…" if len(note) > 600 else ""))
+    else:
+        lines.append("— بدون متن —")
+    rows = [
+        [InlineKeyboardButton("✏️ ویرایش متن/کپشن", callback_data=f"itmed_{item_id}"),
+         InlineKeyboardButton("👁 پیش‌نمایش", callback_data=f"itmpv_{item_id}")],
+        [InlineKeyboardButton("⬆️ بالا", callback_data=f"itmup_{item_id}"),
+         InlineKeyboardButton("⬇️ پایین", callback_data=f"itmdn_{item_id}")],
+        [InlineKeyboardButton("📂 انتقال", callback_data=f"itmpick_m_{item_id}_0"),
+         InlineKeyboardButton("📋 کپی", callback_data=f"itmpick_c_{item_id}_0")],
+        [InlineKeyboardButton("🗑️ حذف", callback_data=f"admdelfile_{item_id}")],
+        [InlineKeyboardButton("🔙 فهرست محتوا", callback_data=f"admfiles_{bid}")],
+    ]
+    return "\n".join(lines), InlineKeyboardMarkup(rows)
+
+
+def _item_missing_kb():
+    return InlineKeyboardMarkup([[InlineKeyboardButton("🏠 پنل مدیریت", callback_data="admhome")]])
+
+
+async def _show_item_card(query, item_id, prefix=""):
+    text, kb = _item_card(item_id, prefix)
+    if text is None:
+        await safe_edit(query, text="❌ این مورد دیگر وجود ندارد.", reply_markup=_item_missing_kb())
+    else:
+        await safe_edit(query, text=text, reply_markup=kb)
+
+
+async def _send_one_item(context, chat_id, item):
+    ftype = item["file_type"]
+    note = item["note"] or ""
+    if ftype == "photo":
+        await send_photo(context, chat_id, item["file_id"], caption=note or None)
+    elif ftype == "video":
+        await send_video(context, chat_id, item["file_id"], caption=note or None)
+    elif ftype == "document":
+        await send_document(context, chat_id, item["file_id"], caption=note or None)
+    else:
+        await send_text(context, chat_id, note or item["file_name"] or "-")
+
+
+def _dest_picker(mode, item_id, parent_id):
+    verb = "انتقال" if mode == "m" else "کپی"
+    rows = []
+    for btn in db.get_buttons(parent_id):
+        rows.append([InlineKeyboardButton("📁 " + strip_color(btn["title"]),
+                                          callback_data=f"itmpick_{mode}_{item_id}_{btn['id']}")])
+    rows.append([InlineKeyboardButton(f"✅ {verb} به همین بخش", callback_data=f"itmdo_{mode}_{item_id}_{parent_id}")])
+    if parent_id != 0:
+        pb = db.get_button(parent_id)
+        up = pb["parent_id"] if pb else 0
+        rows.append([InlineKeyboardButton("⬆️ سطح بالاتر", callback_data=f"itmpick_{mode}_{item_id}_{up}")])
+    rows.append([InlineKeyboardButton("🔙 انصراف", callback_data=f"itmo_{item_id}")])
+    text = (
+        f"📂 انتخاب بخش مقصد برای {verb}\n\n"
+        f"مسیر فعلی: {_section_path(parent_id)}\n\n"
+        f"وارد پوشه‌ها شوید و در بخش دلخواه «{verb} به همین بخش» را بزنید."
+    )
+    return text, InlineKeyboardMarkup(rows)
+
+
+async def item_cb_dispatch(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if not is_admin(update.effective_user.id):
+        await query.answer("⛔ دسترسی ندارید.", show_alert=True)
+        return
+    await query.answer()
+    chat_id = update.effective_chat.id
+    parts = query.data.split("_")
+    cmd = parts[0]
+    try:
+        if cmd in ("itmo", "itmcancel"):
+            await _show_item_card(query, int(parts[1]))
+        elif cmd in ("itmup", "itmdn"):
+            item_id = int(parts[1])
+            new_id = db.swap_catalog_with_neighbor(item_id, -1 if cmd == "itmup" else 1)
+            await _show_item_card(query, new_id or item_id)
+        elif cmd == "itmpv":
+            item = db.get_catalog_by_id(int(parts[1]))
+            if item:
+                await _send_one_item(context, chat_id, item)
+        elif cmd == "itmpvs":
+            await _send_section_items(context, chat_id, int(parts[1]))
+        elif cmd == "itmpick":
+            mode, item_id, parent_id = parts[1], int(parts[2]), int(parts[3])
+            if mode not in ("m", "c") or not db.get_catalog_by_id(item_id):
+                await safe_edit(query, text="❌ این مورد دیگر وجود ندارد.", reply_markup=_item_missing_kb())
+                return
+            text, kb = _dest_picker(mode, item_id, parent_id)
+            await safe_edit(query, text=text, reply_markup=kb)
+        elif cmd == "itmdo":
+            mode, item_id, dest = parts[1], int(parts[2]), int(parts[3])
+            item = db.get_catalog_by_id(item_id)
+            if mode not in ("m", "c") or not item:
+                await safe_edit(query, text="❌ این مورد دیگر وجود ندارد.", reply_markup=_item_missing_kb())
+                return
+            if dest != 0 and not db.get_button(dest):
+                await safe_edit(query, text="❌ بخش مقصد پیدا نشد.", reply_markup=_item_missing_kb())
+                return
+            if mode == "m":
+                if dest == item["button_id"]:
+                    await _show_item_card(query, item_id, "ℹ️ این مورد از قبل در همین بخش است.\n\n")
+                    return
+                new_id = db.move_catalog(item_id, dest)
+                log_admin_activity(update, "انتقال محتوا", f"#{item_id} -> {_section_path(dest)}")
+                await _show_item_card(query, new_id, "✅ منتقل شد.\n\n")
+            else:
+                new_id = db.copy_catalog(item_id, dest)
+                log_admin_activity(update, "کپی محتوا", f"#{item_id} -> {_section_path(dest)}")
+                await _show_item_card(query, new_id, "✅ کپی شد (این نسخهٔ جدید در بخش مقصد است).\n\n")
+    except Exception as e:
+        logger.exception("item_cb_dispatch failed")
+        try:
+            await context.bot.send_message(chat_id, f"❌ خطا: {e}")
+        except Exception:
+            pass
+
+
+async def prompt_edit_item(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if not is_admin(update.effective_user.id):
+        await query.answer("⛔ دسترسی ندارید.", show_alert=True)
+        return ConversationHandler.END
+    await query.answer()
+    item_id = int(query.data.split("_", 1)[1])
+    item = db.get_catalog_by_id(item_id)
+    if not item:
+        await safe_edit(query, text="❌ این مورد دیگر وجود ندارد.", reply_markup=_item_missing_kb())
+        return ConversationHandler.END
+    context.user_data["edit_item_id"] = item_id
+    current = (item["note"] or "")[:1500] or "— خالی —"
+    if item["file_type"] == "text":
+        hint = "متن جدید را ارسال کنید:"
+    else:
+        hint = "کپشن جدید را ارسال کنید (حداکثر ۱۰۲۴ کاراکتر).\nبرای حذف کپشن فقط - ارسال کنید:"
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton("🔙 انصراف", callback_data=f"itmcancel_{item_id}")]])
+    await safe_edit(query, text=f"✏️ ویرایش\n\nمتن فعلی:\n{current}\n\n{hint}", reply_markup=kb)
+    return EDIT_ITEM
+
+
+async def cancel_edit_item(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    item_id = int(query.data.split("_", 1)[1])
+    context.user_data.pop("edit_item_id", None)
+    await _show_item_card(query, item_id)
+    return ConversationHandler.END
+
+
+async def save_edit_item(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    item_id = context.user_data.get("edit_item_id")
+    item = db.get_catalog_by_id(item_id) if item_id else None
+    if not item:
+        context.user_data.pop("edit_item_id", None)
+        await reply_text(update, context, "❌ این مورد دیگر وجود ندارد.")
+        return ConversationHandler.END
+    is_text = item["file_type"] == "text"
+    new_note = (update.message.text or "").strip()
+    if new_note == "-" and not is_text:
+        new_note = ""
+    if is_text and not new_note:
+        await reply_text(update, context, "❌ متن نمی‌تواند خالی باشد. دوباره ارسال کنید:")
+        return EDIT_ITEM
+    limit = 4096 if is_text else 1024
+    if len(new_note) > limit:
+        await reply_text(update, context, f"❌ متن {len(new_note)} کاراکتر است؛ حداکثر {limit} مجاز است. کوتاه‌تر ارسال کنید:")
+        return EDIT_ITEM
+    db.update_catalog_note(item_id, new_note)
+    context.user_data.pop("edit_item_id", None)
+    log_admin_activity(update, "ویرایش محتوا", f"#{item_id}")
+    text, kb = _item_card(item_id, "✅ ذخیره شد.\n\n")
+    await reply_text(update, context, text, reply_markup=kb)
+    return ConversationHandler.END
+
+
+async def album_toggle_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if not is_admin(update.effective_user.id):
+        await query.answer("⛔ دسترسی ندارید.", show_alert=True)
+        return
+    new_val = "0" if is_album_mode() else "1"
+    db.set_setting(ALBUM_MODE_KEY, new_val)
+    await query.answer("آلبوم روشن شد" if new_val == "1" else "آلبوم خاموش شد")
+    log_admin_activity(update, "تغییر حالت آلبوم", "روشن" if new_val == "1" else "خاموش")
+    await safe_edit(query, text=admin_home_text(), reply_markup=admin_home_kb())
+
+
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
     logger.error("Exception while handling an update:", exc_info=context.error)
 
@@ -1293,6 +1542,7 @@ def main():
             CallbackQueryHandler(prompt_submenu_text, pattern=r"^admsubmenutext$"),
             CallbackQueryHandler(prompt_broadcast, pattern=r"^admbroadcast$"),
             CallbackQueryHandler(prompt_restore, pattern=r"^admrestore$"),
+            CallbackQueryHandler(prompt_edit_item, pattern=r"^itmed_"),
         ],
         states={
             ADD_BTN: [MessageHandler(filters.TEXT & ~filters.COMMAND, save_new_btn)],
@@ -1310,6 +1560,10 @@ def main():
             SET_SUBMENU_TEXT: [MessageHandler(filters.TEXT & ~filters.COMMAND, set_submenu_text_receive)],
             BROADCAST: [MessageHandler(~filters.COMMAND, broadcast_receive)],
             RESTORE_DB: [MessageHandler(filters.Document.ALL & ~filters.COMMAND, restore_db_receive)],
+            EDIT_ITEM: [
+                CallbackQueryHandler(cancel_edit_item, pattern=r"^itmcancel_"),
+                MessageHandler(filters.TEXT & ~filters.COMMAND, save_edit_item),
+            ],
         },
         fallbacks=[
             CommandHandler("cancel", cancel),
@@ -1332,9 +1586,14 @@ def main():
     app.add_handler(CommandHandler("contact", contact_cmd))
     app.add_handler(CommandHandler("clear", clear_chat))
     app.add_handler(CommandHandler("search", search_cmd))
+    app.add_handler(CallbackQueryHandler(album_toggle_cb, pattern=r"^admtogglealbum$"))
     app.add_handler(CallbackQueryHandler(
         admin_cb_dispatch,
         pattern=r"^(admhome|admtoggleglass|admstats|admlog|admbackup|admresetmenu|admresetmenuyes|admtree_|admmoveup_|admmovedown_|admfiles_|admdelfile_|admdelfileyes_|admdelbtn_|admdelbtnyes_|admcolor_|admcolorset_|noop)"
+    ))
+    app.add_handler(CallbackQueryHandler(
+        item_cb_dispatch,
+        pattern=r"^itm(o|up|dn|pv|pvs|pick|do|cancel)_"
     ))
     app.add_handler(CallbackQueryHandler(
         user_cb_dispatch,
