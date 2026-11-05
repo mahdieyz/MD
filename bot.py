@@ -70,6 +70,7 @@ CONTACT_BTN = "🛒 ثبت سفارش / تماس با ما"
 ADMIN_BTN = "🔧 پنل مدیریت"
 BACK_HOME_BTN = "🔙 بازگشت به منوی اصلی"
 SEARCH_BTN = "🔍 جستجو"
+BACK_UP_BTN = "🔙 بازگشت"
 PREV_PAGE_BTN = "⬅️ صفحه قبل"
 NEXT_PAGE_BTN = "➡️ صفحه بعد"
 DIVIDER = "➖➖➖➖➖➖➖➖➖➖"
@@ -297,7 +298,12 @@ def build_menu_kb_from_items(page_items, parent_id, user_id, page, total_pages):
         if is_admin(user_id):
             rows.append([KeyboardButton(ADMIN_BTN)])
     else:
-        rows.append([KeyboardButton(BACK_HOME_BTN)])
+        _cur = db.get_button(parent_id)
+        _grand = _cur["parent_id"] if _cur else 0
+        if _grand:
+            rows.append([KeyboardButton(BACK_UP_BTN), KeyboardButton(BACK_HOME_BTN)])
+        else:
+            rows.append([KeyboardButton(BACK_HOME_BTN)])
 
     return ReplyKeyboardMarkup(rows, resize_keyboard=True)
 
@@ -346,11 +352,23 @@ async def _flush_media_batch(context, chat_id, batch):
 async def _send_section_items(context, chat_id, button_id):
     items = db.get_catalogs(button_id)
     batch = []
+    batch_gid = None
     for item in items:
         ftype = item["file_type"]
         note = item["note"] or ""
         if ftype in ("photo", "video"):
-            batch.append((ftype, item["file_id"], note))
+            gid = item["media_group_id"]
+            if gid:
+                if batch and batch_gid != gid:
+                    await _flush_media_batch(context, chat_id, batch)
+                    batch = []
+                batch.append((ftype, item["file_id"], note))
+                batch_gid = gid
+                continue
+            if batch:
+                await _flush_media_batch(context, chat_id, batch)
+                batch = []
+            await _send_single_media(context, chat_id, ftype, item["file_id"], note)
             continue
         if batch:
             await _flush_media_batch(context, chat_id, batch)
@@ -443,6 +461,9 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     parent_id = context.user_data.get("parent_id", 0)
 
+    if text in (PREV_PAGE_BTN, NEXT_PAGE_BTN, BACK_UP_BTN, BACK_HOME_BTN, CONTACT_BTN):
+        await auto_clean(update, context)
+
     if text == PREV_PAGE_BTN:
         page = context.user_data.get("menu_page", 0)
         await show_menu(context, chat_id, parent_id, user_id, page=max(0, page - 1))
@@ -451,6 +472,14 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if text == NEXT_PAGE_BTN:
         page = context.user_data.get("menu_page", 0)
         await show_menu(context, chat_id, parent_id, user_id, page=page + 1)
+        return
+
+    if text == BACK_UP_BTN:
+        _cur = db.get_button(parent_id) if parent_id else None
+        _up = _cur["parent_id"] if _cur else 0
+        context.user_data["parent_id"] = _up
+        context.user_data["menu_page"] = 0
+        await show_menu(context, chat_id, _up, user_id, page=0)
         return
 
     if text == BACK_HOME_BTN:
@@ -476,12 +505,14 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             parent_id = 0
 
     if button:
+        await auto_clean(update, context)
         await enter_button(update, context, button)
     else:
         await reply_text(update, context, "متوجه نشدم. لطفاً از دکمه‌های منو استفاده کنید.")
 
 
 async def menu_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await auto_clean(update, context)
     user_id = update.effective_user.id
     chat_id = update.effective_chat.id
     context.user_data["parent_id"] = 0
@@ -493,6 +524,7 @@ async def menu_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def contact_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await auto_clean(update, context)
     await reply_text(update, context, get_contact_message(), reply_markup=contact_inline_kb())
 
 
@@ -647,7 +679,7 @@ async def admin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 def admin_home_text() -> str:
     glass = "فعال ✅" if is_glass_mode() else "غیرفعال ❌"
     album = "روشن ✅" if is_album_mode() else "خاموش ❌"
-    return f"🔧 پنل مدیریت\n\nحالت شیشه‌ای (دکمه‌های شناور): {glass}\nارسال آلبومی عکس/ویدیو: {album}"
+    return f"🔧 پنل مدیریت\n\nحالت شیشه‌ای (دکمه‌های شناور): {glass}\nارسال آلبومی عکس/ویدیو: {album}\nپاکسازی خودکار گفتگو: {'روشن ✅' if is_auto_clean() else 'خاموش ❌'}"
 
 
 def admin_home_kb() -> InlineKeyboardMarkup:
@@ -656,6 +688,7 @@ def admin_home_kb() -> InlineKeyboardMarkup:
         [InlineKeyboardButton("🌳 مدیریت منو", callback_data="admtree_0")],
         [InlineKeyboardButton(glass_label, callback_data="admtoggleglass")],
         [InlineKeyboardButton("🖼 آلبوم: روشن ✅ (برای خاموش کردن بزنید)" if is_album_mode() else "🖼 آلبوم: خاموش ❌ (برای روشن کردن بزنید)", callback_data="admtogglealbum")],
+        [InlineKeyboardButton("🧹 پاکسازی خودکار: روشن ✅ (برای خاموش کردن بزنید)" if is_auto_clean() else "🧹 پاکسازی خودکار: خاموش ❌ (برای روشن کردن بزنید)", callback_data="admtoggleclean")],
         [InlineKeyboardButton("👋 پیام خوش‌آمدگویی", callback_data="admwelcome")],
         [InlineKeyboardButton("🏠 متن سربرگ منوی اصلی", callback_data="admmenutext")],
         [InlineKeyboardButton("📂 متن سربرگ زیرمنوها", callback_data="admsubmenutext")],
@@ -1039,11 +1072,11 @@ async def add_content_receive(update: Update, context: ContextTypes.DEFAULT_TYPE
     if message.photo:
         file_id = message.photo[-1].file_id
         note = message.caption or ""
-        db.add_catalog_file(button_id, file_id, None, note, "photo")
+        db.add_catalog_file(button_id, file_id, None, note, "photo", media_group_id=message.media_group_id)
     elif message.video:
         file_id = message.video.file_id
         note = message.caption or ""
-        db.add_catalog_file(button_id, file_id, getattr(message.video, "file_name", None), note, "video")
+        db.add_catalog_file(button_id, file_id, getattr(message.video, "file_name", None), note, "video", media_group_id=message.media_group_id)
     elif message.document:
         file_id = message.document.file_id
         file_name = message.document.file_name
@@ -1494,6 +1527,57 @@ async def album_toggle_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await safe_edit(query, text=admin_home_text(), reply_markup=admin_home_kb())
 
 
+AUTO_CLEAN_KEY = "auto_clean"
+
+
+def is_auto_clean() -> bool:
+    return db.get_setting(AUTO_CLEAN_KEY) == "1"
+
+
+async def _delete_ids(context, chat_id, ids):
+    ids = list(dict.fromkeys(ids))
+    for i in range(0, len(ids), 100):
+        chunk = ids[i:i + 100]
+        try:
+            await context.bot.delete_messages(chat_id, chunk)
+        except Exception:
+            for mid in chunk:
+                try:
+                    await context.bot.delete_message(chat_id, mid)
+                except Exception:
+                    pass
+
+
+async def auto_clean(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    # Deletes all tracked messages except the one being handled right now.
+    if not is_auto_clean():
+        return
+    msg = update.effective_message
+    if not msg:
+        return
+    chat_id = update.effective_chat.id
+    keep = msg.message_id
+    old = [m for m in context.chat_data.get("msg_ids", []) if m != keep]
+    context.chat_data["msg_ids"] = [keep]
+    if old:
+        try:
+            await _delete_ids(context, chat_id, old)
+        except Exception:
+            logger.exception("auto_clean failed")
+
+
+async def autoclean_toggle_cb(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if not is_admin(update.effective_user.id):
+        await query.answer("⛔ دسترسی ندارید.", show_alert=True)
+        return
+    new_val = "0" if is_auto_clean() else "1"
+    db.set_setting(AUTO_CLEAN_KEY, new_val)
+    await query.answer("پاکسازی خودکار روشن شد" if new_val == "1" else "پاکسازی خودکار خاموش شد")
+    log_admin_activity(update, "تغییر پاکسازی خودکار", "روشن" if new_val == "1" else "خاموش")
+    await safe_edit(query, text=admin_home_text(), reply_markup=admin_home_kb())
+
+
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
     logger.error("Exception while handling an update:", exc_info=context.error)
 
@@ -1587,6 +1671,7 @@ def main():
     app.add_handler(CommandHandler("clear", clear_chat))
     app.add_handler(CommandHandler("search", search_cmd))
     app.add_handler(CallbackQueryHandler(album_toggle_cb, pattern=r"^admtogglealbum$"))
+    app.add_handler(CallbackQueryHandler(autoclean_toggle_cb, pattern=r"^admtoggleclean$"))
     app.add_handler(CallbackQueryHandler(
         admin_cb_dispatch,
         pattern=r"^(admhome|admtoggleglass|admstats|admlog|admbackup|admresetmenu|admresetmenuyes|admtree_|admmoveup_|admmovedown_|admfiles_|admdelfile_|admdelfileyes_|admdelbtn_|admdelbtnyes_|admcolor_|admcolorset_|noop)"
