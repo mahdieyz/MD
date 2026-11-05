@@ -651,6 +651,8 @@ def build_tree_kb(parent_id: int) -> InlineKeyboardMarkup:
 def _item_label(item) -> str:
     if item["file_type"] == "photo":
         return f"🖼 {item['note'] or item['file_name'] or 'عکس'}"
+    elif item["file_type"] == "video":
+        return f"🎬 {item['note'] or item['file_name'] or 'ویدیو'}"
     elif item["file_type"] == "document":
         return f"📎 {item['note'] or item['file_name'] or 'فایل'}"
     else:
