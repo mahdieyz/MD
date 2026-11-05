@@ -227,6 +227,12 @@ async def send_document(context, chat_id, document, caption=None, reply_markup=N
     return msg
 
 
+async def send_video(context, chat_id, video, caption=None, reply_markup=None):
+    msg = await context.bot.send_video(chat_id, video, caption=caption, reply_markup=reply_markup)
+    track_message(context, msg.message_id)
+    return msg
+
+
 async def reply_text(update: Update, context, text, reply_markup=None, parse_mode=None):
     msg = await update.effective_message.reply_text(text, reply_markup=reply_markup, parse_mode=parse_mode)
     track_message(context, msg.message_id)
@@ -283,6 +289,8 @@ async def _send_section_items(context, chat_id, button_id):
         note = item["note"] or ""
         if ftype == "photo":
             await send_photo(context, chat_id, item["file_id"], caption=note or None)
+        elif ftype == "video":
+            await send_video(context, chat_id, item["file_id"], caption=note or None)
         elif ftype == "document":
             await send_document(context, chat_id, item["file_id"], caption=note or None)
         else:
@@ -612,7 +620,7 @@ def build_tree_kb(parent_id: int) -> InlineKeyboardMarkup:
         ])
 
     rows.append([InlineKeyboardButton("➕ افزودن دکمه/گروه", callback_data=f"admaddbtn_{parent_id}")])
-    rows.append([InlineKeyboardButton("➕ افزودن محتوا (متن/عکس/فایل)", callback_data=f"admaddcontent_{parent_id}")])
+    rows.append([InlineKeyboardButton("➕ افزودن محتوا (متن/عکس/ویدیو/فایل)", callback_data=f"admaddcontent_{parent_id}")])
 
     if parent_id != 0:
         parent = db.get_button(parent_id)
@@ -920,7 +928,7 @@ async def prompt_add_content(update: Update, context: ContextTypes.DEFAULT_TYPE)
     await safe_edit(
         query,
         text=(
-            "📤 حالا می‌توانید عکس، فایل یا متن ارسال کنید.\n"
+            "📤 حالا می‌توانید عکس، ویدیو، فایل یا متن ارسال کنید.\n"
             "می‌توانید چند مورد پشت سر هم بفرستید (حتی چند عکس با هم).\n"
             "وقتی تمام شد، روی «پایان افزودن» بزنید."
         ),
@@ -960,6 +968,10 @@ async def add_content_receive(update: Update, context: ContextTypes.DEFAULT_TYPE
         file_id = message.photo[-1].file_id
         note = message.caption or ""
         db.add_catalog_file(button_id, file_id, None, note, "photo")
+    elif message.video:
+        file_id = message.video.file_id
+        note = message.caption or ""
+        db.add_catalog_file(button_id, file_id, getattr(message.video, "file_name", None), note, "video")
     elif message.document:
         file_id = message.document.file_id
         file_name = message.document.file_name
@@ -968,7 +980,7 @@ async def add_content_receive(update: Update, context: ContextTypes.DEFAULT_TYPE
     elif message.text:
         db.add_catalog_file(button_id, None, None, message.text.strip(), "text")
     else:
-        await reply_text(update, context, "❌ نوع پیام پشتیبانی نمی‌شود. عکس، فایل یا متن ارسال کنید.")
+        await reply_text(update, context, "❌ نوع پیام پشتیبانی نمی‌شود. عکس، ویدیو، فایل یا متن ارسال کنید.")
         return ADD_CONTENT
 
     context.user_data["content_added_count"] = context.user_data.get("content_added_count", 0) + 1
@@ -1234,7 +1246,7 @@ def main():
             RENAME_BTN_COLOR: [CallbackQueryHandler(save_rename_btn_color, pattern=r"^admrencolor")],
             ADD_CONTENT: [
                 CallbackQueryHandler(finish_add_content, pattern=r"^admfinishcontent$"),
-                MessageHandler((filters.TEXT | filters.PHOTO | filters.Document.ALL) & ~filters.COMMAND, add_content_receive),
+                MessageHandler((filters.TEXT | filters.PHOTO | filters.VIDEO | filters.Document.ALL) & ~filters.COMMAND, add_content_receive),
             ],
             SET_CONTACT: [MessageHandler(filters.TEXT & ~filters.COMMAND, set_contact_receive)],
             SET_PHONE: [MessageHandler(filters.TEXT & ~filters.COMMAND, set_phone_receive)],
