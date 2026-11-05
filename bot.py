@@ -156,11 +156,21 @@ def get_submenu_text() -> str:
     return val if val else SUBMENU_PLACEHOLDER
 
 
+_DIGIT_MAP = {}
+for _i in range(10):
+    _DIGIT_MAP[0x06F0 + _i] = ord("0") + _i  # Persian digits
+    _DIGIT_MAP[0x0660 + _i] = ord("0") + _i  # Arabic-Indic digits
+
+
+def normalize_digits(text: str) -> str:
+    return text.translate(_DIGIT_MAP)
+
+
 def sanitize_phone(raw: str) -> str:
-    raw = raw.strip()
+    raw = normalize_digits(raw.strip())
     digits = ""
     for i, ch in enumerate(raw):
-        if ch.isdigit():
+        if ch in "0123456789":
             digits += ch
         elif ch == "+" and i == 0:
             digits += ch
@@ -174,12 +184,20 @@ def paginate(items, page: int, page_size: int = PAGE_SIZE):
     return items[start:start + page_size], page, total_pages
 
 
-def contact_inline_kb(back: bool = False) -> InlineKeyboardMarkup:
-    phone = get_contact_phone()
-    rows = [[InlineKeyboardButton("☎️ تماس مستقیم", url=f"tel:{phone}")]]
-    if back:
-        rows.append([InlineKeyboardButton(BACK_HOME_BTN, callback_data="uhome")])
-    return InlineKeyboardMarkup(rows)
+def contact_inline_kb(back: bool = False):
+    # Telegram rejects tel: URLs in inline buttons, so only a back button is possible.
+    if not back:
+        return None
+    return InlineKeyboardMarkup([[InlineKeyboardButton(BACK_HOME_BTN, callback_data="uhome")]])
+
+
+def get_contact_message() -> str:
+    # Phone is shown as plain ASCII-digit text so Telegram makes it tappable.
+    text = get_contact_text()
+    phone = normalize_digits(get_contact_phone()).strip()
+    if phone and phone not in text:
+        text = f"{text}\n\n☎️ {phone}"
+    return text
 
 
 async def safe_edit(query, text=None, reply_markup=None, parse_mode=None):
@@ -394,7 +412,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if text == CONTACT_BTN:
-        await send_text(context, chat_id, get_contact_text(), reply_markup=contact_inline_kb())
+        await send_text(context, chat_id, get_contact_message(), reply_markup=contact_inline_kb())
         return
 
     if text == ADMIN_BTN:
@@ -427,7 +445,7 @@ async def menu_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def contact_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await reply_text(update, context, get_contact_text(), reply_markup=contact_inline_kb())
+    await reply_text(update, context, get_contact_message(), reply_markup=contact_inline_kb())
 
 
 async def clear_chat(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -522,7 +540,7 @@ async def user_cb_dispatch(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if data == "ucontact":
-        await safe_edit(query, text=get_contact_text(), reply_markup=contact_inline_kb(back=True))
+        await safe_edit(query, text=get_contact_message(), reply_markup=contact_inline_kb(back=True))
         return
 
     if data == "usearch":
