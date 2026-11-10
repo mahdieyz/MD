@@ -386,7 +386,7 @@ async def show_menu(context, chat_id, parent_id, user_id, page=0):
     context.user_data["menu_page"] = page
     context.user_data["parent_id"] = parent_id
 
-    text = get_main_menu_text() if parent_id == 0 else get_submenu_text()
+    text = get_main_menu_text() if parent_id == 0 else get_group_header(parent_id)
     if total_pages > 1:
         text = f"{text}\n\n(صفحه {page + 1} از {total_pages})"
 
@@ -584,14 +584,22 @@ def build_menu_inline_kb(parent_id, user_id, page=0):
         if is_admin(user_id):
             rows.append([InlineKeyboardButton(ADMIN_BTN, callback_data="admhome")])
     else:
-        rows.append([InlineKeyboardButton(BACK_HOME_BTN, callback_data="uhome")])
+        _cur = db.get_button(parent_id)
+        _grand = _cur["parent_id"] if _cur else 0
+        if _grand:
+            rows.append([
+                InlineKeyboardButton("🔙 بازگشت", callback_data=f"uback_{parent_id}"),
+                InlineKeyboardButton("🏠 منوی اصلی", callback_data="uhome"),
+            ])
+        else:
+            rows.append([InlineKeyboardButton(BACK_HOME_BTN, callback_data="uhome")])
 
     return InlineKeyboardMarkup(rows), page, total_pages
 
 
 async def render_user_menu(query, context, parent_id, page, user_id, chat_id=None):
     kb, page, total_pages = build_menu_inline_kb(parent_id, user_id, page)
-    text = get_main_menu_text() if parent_id == 0 else get_submenu_text()
+    text = get_main_menu_text() if parent_id == 0 else get_group_header(parent_id)
     if total_pages > 1:
         text = f"{text}\n\n(صفحه {page + 1} از {total_pages})"
 
@@ -606,6 +614,34 @@ async def render_user_menu(query, context, parent_id, page, user_id, chat_id=Non
         await send_text(context, chat_id, text, reply_markup=kb)
 
 
+async def render_user_menu_bottom(query, context, parent_id, page, user_id, chat_id):
+    """Send the menu as a NEW message at the bottom, then delete the old one."""
+    kb, page, total_pages = build_menu_inline_kb(parent_id, user_id, page)
+    text = get_main_menu_text() if parent_id == 0 else get_group_header(parent_id)
+    if total_pages > 1:
+        text = f"{text}\n\n(صفحه {page + 1} از {total_pages})"
+    await send_text(context, chat_id, text, reply_markup=kb)
+    try:
+        await query.message.delete()
+    except Exception:
+        pass
+
+
+async def glass_auto_clean(query, context):
+    """Glass-mode auto-clean: delete tracked messages except the tapped menu."""
+    if not is_auto_clean():
+        return
+    chat_id = query.message.chat_id
+    keep = query.message.message_id
+    old = [m for m in context.chat_data.get("msg_ids", []) if m != keep]
+    context.chat_data["msg_ids"] = [keep]
+    if old:
+        try:
+            await _delete_ids(context, chat_id, old)
+        except Exception:
+            logger.exception("glass_auto_clean failed")
+
+
 async def user_cb_dispatch(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
@@ -613,10 +649,22 @@ async def user_cb_dispatch(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user_id = update.effective_user.id
     chat_id = query.message.chat_id
 
+    if data != "usearch":
+        await glass_auto_clean(query, context)
+
     if data == "uhome":
         context.user_data["parent_id"] = 0
         context.user_data["menu_page"] = 0
         await render_user_menu(query, context, 0, 0, user_id)
+        return
+
+    if data.startswith("uback_"):
+        cur_id = int(data.split("_", 1)[1])
+        cur = db.get_button(cur_id)
+        up = cur["parent_id"] if cur else 0
+        context.user_data["parent_id"] = up
+        context.user_data["menu_page"] = 0
+        await render_user_menu(query, context, up, 0, user_id)
         return
 
     if data == "ucontact":
@@ -646,7 +694,14 @@ async def user_cb_dispatch(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await _send_section_items(context, chat_id, button_id)
         context.user_data["parent_id"] = button_id
         context.user_data["menu_page"] = 0
-        await render_user_menu(query, context, button_id, 0, user_id, chat_id=chat_id)
+        try:
+            has_items = bool(db.get_catalogs(button_id))
+        except Exception:
+            has_items = True
+        if has_items:
+            await render_user_menu_bottom(query, context, button_id, 0, user_id, chat_id)
+        else:
+            await render_user_menu(query, context, button_id, 0, user_id, chat_id=chat_id)
         return
 
 
@@ -719,6 +774,7 @@ def build_tree_kb(parent_id: int) -> InlineKeyboardMarkup:
             InlineKeyboardButton("⬇️ پایین", callback_data=f"admmovedown_{item['id']}"),
             InlineKeyboardButton("📄 محتوا", callback_data=f"admfiles_{item['id']}"),
         ])
+        rows.append([InlineKeyboardButton(("📝✅ " if db.get_setting(f"group_text_{item['id']}") else "📝 ") + "سربرگ این گروه", callback_data=f"admgtext_{item['id']}")])
 
     rows.append([InlineKeyboardButton("➕ افزودن دکمه/گروه", callback_data=f"admaddbtn_{parent_id}")])
     rows.append([InlineKeyboardButton("➕ افزودن محتوا (متن/عکس/ویدیو/فایل)", callback_data=f"admaddcontent_{parent_id}")])
@@ -1578,6 +1634,79 @@ async def autoclean_toggle_cb(update: Update, context: ContextTypes.DEFAULT_TYPE
     await safe_edit(query, text=admin_home_text(), reply_markup=admin_home_kb())
 
 
+GROUP_TEXT = 1002
+
+
+def get_group_header(button_id) -> str:
+    custom = db.get_setting(f"group_text_{button_id}")
+    if custom:
+        return custom
+    global_text = db.get_setting(SUBMENU_TEXT_KEY)
+    if global_text:
+        return global_text
+    btn = db.get_button(button_id)
+    return strip_color(btn["title"]) if btn else get_submenu_text()
+
+
+async def prompt_group_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    if not is_admin(update.effective_user.id):
+        await query.answer("⛔ دسترسی ندارید.", show_alert=True)
+        return ConversationHandler.END
+    await query.answer()
+    bid = int(query.data.split("_", 1)[1])
+    btn = db.get_button(bid)
+    if not btn:
+        await safe_edit(query, text="❌ این گروه دیگر وجود ندارد.", reply_markup=_item_missing_kb())
+        return ConversationHandler.END
+    context.user_data["gtext_button_id"] = bid
+    custom = db.get_setting(f"group_text_{bid}")
+    current = custom or f"(پیش‌فرض) {get_submenu_text()}"
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton("🔙 انصراف", callback_data=f"admgcancel_{bid}")]])
+    await safe_edit(
+        query,
+        text=(f"📝 سربرگ گروه «{strip_color(btn['title'])}»\n\n"
+              f"متن فعلی:\n{current[:1500]}\n\n"
+              "متن جدید را ارسال کنید.\n"
+              "برای بازگشت به سربرگ پیش‌فرض زیرمنوها فقط - ارسال کنید:"),
+        reply_markup=kb,
+    )
+    return GROUP_TEXT
+
+
+async def cancel_group_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    query = update.callback_query
+    await query.answer()
+    bid = int(query.data.split("_", 1)[1])
+    context.user_data.pop("gtext_button_id", None)
+    btn = db.get_button(bid)
+    await safe_edit(query, text="🌳 مدیریت منو:", reply_markup=build_tree_kb(btn["parent_id"] if btn else 0))
+    return ConversationHandler.END
+
+
+async def save_group_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    bid = context.user_data.get("gtext_button_id")
+    btn = db.get_button(bid) if bid else None
+    if not btn:
+        context.user_data.pop("gtext_button_id", None)
+        await reply_text(update, context, "❌ این گروه دیگر وجود ندارد.")
+        return ConversationHandler.END
+    txt = (update.message.text or "").strip()
+    if len(txt) > 4000:
+        await reply_text(update, context, f"❌ متن {len(txt)} کاراکتر است؛ حداکثر 4000 مجاز است. کوتاه‌تر ارسال کنید:")
+        return GROUP_TEXT
+    if not txt:
+        await reply_text(update, context, "❌ متن خالی است. دوباره ارسال کنید:")
+        return GROUP_TEXT
+    reset = txt == "-"
+    db.set_setting(f"group_text_{bid}", "" if reset else txt)
+    context.user_data.pop("gtext_button_id", None)
+    log_admin_activity(update, "سربرگ گروه", f"#{bid} " + ("پیش‌فرض" if reset else "تنظیم شد"))
+    msg = "✅ سربرگ پیش‌فرض بازگردانده شد." if reset else "✅ سربرگ ذخیره شد."
+    await reply_text(update, context, f"{msg}\n\n🌳 مدیریت منو:", reply_markup=build_tree_kb(btn["parent_id"]))
+    return ConversationHandler.END
+
+
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE):
     logger.error("Exception while handling an update:", exc_info=context.error)
 
@@ -1592,7 +1721,6 @@ async def post_init(application: Application):
         BotCommand("search", "🔍 جستجو در منو"),
         BotCommand("contact", "📞 اطلاعات تماس"),
         BotCommand("clear", "🧹 پاک کردن پیام‌های این چت"),
-        BotCommand("admin", "🔧 پنل مدیریت (ادمین)"),
         BotCommand("cancel", "❌ لغو عملیات جاری"),
     ]
     await application.bot.set_my_commands(commands)
@@ -1626,6 +1754,7 @@ def main():
             CallbackQueryHandler(prompt_submenu_text, pattern=r"^admsubmenutext$"),
             CallbackQueryHandler(prompt_broadcast, pattern=r"^admbroadcast$"),
             CallbackQueryHandler(prompt_restore, pattern=r"^admrestore$"),
+            CallbackQueryHandler(prompt_group_text, pattern=r"^admgtext_"),
             CallbackQueryHandler(prompt_edit_item, pattern=r"^itmed_"),
         ],
         states={
@@ -1644,6 +1773,10 @@ def main():
             SET_SUBMENU_TEXT: [MessageHandler(filters.TEXT & ~filters.COMMAND, set_submenu_text_receive)],
             BROADCAST: [MessageHandler(~filters.COMMAND, broadcast_receive)],
             RESTORE_DB: [MessageHandler(filters.Document.ALL & ~filters.COMMAND, restore_db_receive)],
+            GROUP_TEXT: [
+                CallbackQueryHandler(cancel_group_text, pattern=r"^admgcancel_"),
+                MessageHandler(filters.TEXT & ~filters.COMMAND, save_group_text),
+            ],
             EDIT_ITEM: [
                 CallbackQueryHandler(cancel_edit_item, pattern=r"^itmcancel_"),
                 MessageHandler(filters.TEXT & ~filters.COMMAND, save_edit_item),
@@ -1682,7 +1815,7 @@ def main():
     ))
     app.add_handler(CallbackQueryHandler(
         user_cb_dispatch,
-        pattern=r"^(ucat_\d+|uhome|ucontact|usearch|umenu_\d+_\d+)$"
+        pattern=r"^(ucat_\d+|uback_\d+|uhome|ucontact|usearch|umenu_\d+_\d+)$"
     ))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     app.add_error_handler(error_handler)

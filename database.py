@@ -116,6 +116,9 @@ class Database:
                 if not self._column_exists(cur, "catalogs", "uploaded_at"):
                     cur.execute("ALTER TABLE catalogs ADD COLUMN uploaded_at TEXT DEFAULT (datetime('now'))")
 
+            if not self._column_exists(cur, "catalogs", "media_group_id"):
+                cur.execute("ALTER TABLE catalogs ADD COLUMN media_group_id TEXT")
+
             if not self._table_exists(cur, "activity_log"):
                 cur.execute("""
                     CREATE TABLE activity_log (
@@ -334,15 +337,15 @@ class Database:
     # ------------------------------------------------------------------
     # Catalog content
     # ------------------------------------------------------------------
-    def add_catalog_file(self, button_id, file_id, file_name, note, file_type, category_key=None):
+    def add_catalog_file(self, button_id, file_id, file_name, note, file_type, category_key=None, media_group_id=None):
         with self.conn() as conn:
             cur = conn.cursor()
             cur.execute(
                 """
-                INSERT INTO catalogs (button_id, file_id, file_name, note, file_type, category_key)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO catalogs (button_id, file_id, file_name, note, file_type, category_key, media_group_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
-                (button_id, file_id, file_name, note, file_type, category_key),
+                (button_id, file_id, file_name, note, file_type, category_key, media_group_id),
             )
             new_id = cur.lastrowid
             conn.commit()
@@ -365,6 +368,71 @@ class Database:
             cur = conn.cursor()
             cur.execute("DELETE FROM catalogs WHERE id = ?", (catalog_id,))
             conn.commit()
+
+    def update_catalog_note(self, catalog_id, note):
+        with self.conn() as conn:
+            cur = conn.cursor()
+            cur.execute("UPDATE catalogs SET note = ? WHERE id = ?", (note, catalog_id))
+            conn.commit()
+
+    def swap_catalog_with_neighbor(self, catalog_id, direction):
+        # direction -1 = up, +1 = down. Swaps CONTENT with the neighbour row so
+        # ordering by id stays valid. Returns the neighbour id (where the content
+        # now lives) or None when there is no neighbour.
+        with self.conn() as conn:
+            cur = conn.cursor()
+            cur.execute("SELECT id, button_id FROM catalogs WHERE id = ?", (catalog_id,))
+            row = cur.fetchone()
+            if not row:
+                return None
+            if direction < 0:
+                cur.execute(
+                    "SELECT id FROM catalogs WHERE button_id = ? AND id < ? ORDER BY id DESC LIMIT 1",
+                    (row[1], catalog_id),
+                )
+            else:
+                cur.execute(
+                    "SELECT id FROM catalogs WHERE button_id = ? AND id > ? ORDER BY id ASC LIMIT 1",
+                    (row[1], catalog_id),
+                )
+            nb = cur.fetchone()
+            if not nb:
+                return None
+            a, other = catalog_id, nb[0]
+            sel = "SELECT file_id, file_name, note, file_type, category_key, media_group_id FROM catalogs WHERE id = ?"
+            cur.execute(sel, (a,))
+            ra = tuple(cur.fetchone())
+            cur.execute(sel, (other,))
+            rb = tuple(cur.fetchone())
+            upd = "UPDATE catalogs SET file_id = ?, file_name = ?, note = ?, file_type = ?, category_key = ?, media_group_id = ? WHERE id = ?"
+            cur.execute(upd, rb + (a,))
+            cur.execute(upd, ra + (other,))
+            conn.commit()
+            return other
+
+    def copy_catalog(self, catalog_id, dest_button_id):
+        with self.conn() as conn:
+            cur = conn.cursor()
+            cur.execute(
+                "SELECT file_id, file_name, note, file_type, category_key FROM catalogs WHERE id = ?",
+                (catalog_id,),
+            )
+            r = cur.fetchone()
+            if not r:
+                return None
+            cur.execute(
+                "INSERT INTO catalogs (button_id, file_id, file_name, note, file_type, category_key) VALUES (?, ?, ?, ?, ?, ?)",
+                (dest_button_id,) + tuple(r),
+            )
+            new_id = cur.lastrowid
+            conn.commit()
+            return new_id
+
+    def move_catalog(self, catalog_id, dest_button_id):
+        new_id = self.copy_catalog(catalog_id, dest_button_id)
+        if new_id is not None:
+            self.delete_catalog(catalog_id)
+        return new_id
 
     def get_section_breakdown(self):
         with self.conn() as conn:
