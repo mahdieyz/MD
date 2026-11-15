@@ -16,6 +16,7 @@ from telegram import (
     MenuButtonCommands,
 )
 from telegram.constants import ParseMode
+from telegram.error import BadRequest as _BadRequest
 from telegram import InputMediaPhoto, InputMediaVideo
 from telegram.ext import (
     Application,
@@ -209,10 +210,29 @@ def get_contact_message() -> str:
     return text
 
 
-async def safe_edit(query, text=None, reply_markup=None, parse_mode=None):
+_HTML_ERR = "can't parse entities"
+
+
+async def _send_html_safe(fn, *args, parse_mode=ParseMode.HTML, **kwargs):
+    """Call a Telegram send function with HTML; retry as plain text if the HTML is rejected."""
+    try:
+        return await fn(*args, parse_mode=parse_mode, **kwargs)
+    except _BadRequest as e:
+        if parse_mode and _HTML_ERR in str(e).lower():
+            return await fn(*args, **kwargs)
+        raise
+
+
+async def safe_edit(query, text=None, reply_markup=None, parse_mode=ParseMode.HTML):
     try:
         if text is not None:
-            await query.edit_message_text(text, reply_markup=reply_markup, parse_mode=parse_mode)
+            try:
+                await query.edit_message_text(text, reply_markup=reply_markup, parse_mode=parse_mode)
+            except _BadRequest as e:
+                if parse_mode and _HTML_ERR in str(e).lower():
+                    await query.edit_message_text(text, reply_markup=reply_markup)
+                else:
+                    raise
         else:
             await query.edit_message_reply_markup(reply_markup=reply_markup)
     except Exception as e:
@@ -236,32 +256,32 @@ def track_message(context: ContextTypes.DEFAULT_TYPE, message_id: int):
         del ids[0:len(ids) - MAX_TRACKED_MESSAGES]
 
 
-async def send_text(context, chat_id, text, reply_markup=None, parse_mode=None):
-    msg = await context.bot.send_message(chat_id, text, reply_markup=reply_markup, parse_mode=parse_mode)
+async def send_text(context, chat_id, text, reply_markup=None, parse_mode=ParseMode.HTML):
+    msg = await _send_html_safe(context.bot.send_message, chat_id, text, reply_markup=reply_markup, parse_mode=parse_mode)
     track_message(context, msg.message_id)
     return msg
 
 
-async def send_photo(context, chat_id, photo, caption=None, reply_markup=None):
-    msg = await context.bot.send_photo(chat_id, photo, caption=caption, reply_markup=reply_markup)
+async def send_photo(context, chat_id, photo, caption=None, reply_markup=None, parse_mode=ParseMode.HTML):
+    msg = await _send_html_safe(context.bot.send_photo, chat_id, photo, caption=caption, reply_markup=reply_markup, parse_mode=parse_mode)
     track_message(context, msg.message_id)
     return msg
 
 
-async def send_document(context, chat_id, document, caption=None, reply_markup=None):
-    msg = await context.bot.send_document(chat_id, document, caption=caption, reply_markup=reply_markup)
+async def send_document(context, chat_id, document, caption=None, reply_markup=None, parse_mode=ParseMode.HTML):
+    msg = await _send_html_safe(context.bot.send_document, chat_id, document, caption=caption, reply_markup=reply_markup, parse_mode=parse_mode)
     track_message(context, msg.message_id)
     return msg
 
 
-async def send_video(context, chat_id, video, caption=None, reply_markup=None):
-    msg = await context.bot.send_video(chat_id, video, caption=caption, reply_markup=reply_markup)
+async def send_video(context, chat_id, video, caption=None, reply_markup=None, parse_mode=ParseMode.HTML):
+    msg = await _send_html_safe(context.bot.send_video, chat_id, video, caption=caption, reply_markup=reply_markup, parse_mode=parse_mode)
     track_message(context, msg.message_id)
     return msg
 
 
-async def reply_text(update: Update, context, text, reply_markup=None, parse_mode=None):
-    msg = await update.effective_message.reply_text(text, reply_markup=reply_markup, parse_mode=parse_mode)
+async def reply_text(update: Update, context, text, reply_markup=None, parse_mode=ParseMode.HTML):
+    msg = await _send_html_safe(update.effective_message.reply_text, text, reply_markup=reply_markup, parse_mode=parse_mode)
     track_message(context, msg.message_id)
     return msg
 
@@ -284,6 +304,8 @@ def build_menu_kb_from_items(page_items, parent_id, user_id, page, total_pages):
             row = []
     if row:
         rows.append(row)
+    if parent_id == 0 and page == 0 and get_order_questions():
+        rows.insert(min(1, len(rows)), [KeyboardButton(ORDER_BTN)])
 
     nav_row = []
     if page > 0:
@@ -334,11 +356,13 @@ async def _flush_media_batch(context, chat_id, batch):
             await _send_single_media(context, chat_id, ftype, file_id, note)
             continue
         notes = [n for _, _, n in chunk if n]
-        shared = "\n\n".join(dict.fromkeys(notes))[:1024] or None
+        shared = "\n\n".join(dict.fromkeys(notes)) or None
+        if shared and "<" not in shared:
+            shared = shared[:1024]
         media = []
         for idx, (ftype, file_id, note) in enumerate(chunk):
             cls = InputMediaPhoto if ftype == "photo" else InputMediaVideo
-            media.append(cls(file_id, caption=shared if idx == 0 else None))
+            media.append(cls(file_id, caption=shared if idx == 0 else None, parse_mode=ParseMode.HTML))
         try:
             msgs = await context.bot.send_media_group(chat_id, media=media)
             for m in msgs:
@@ -452,11 +476,27 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await do_search(update, context, text)
         return
 
+    if is_admin(user_id) and (context.user_data.get("adm_order_add") or context.user_data.get("adm_order_edit") is not None):
+        await order_admin_text(update, context, text)
+        return
+
+    if context.user_data.get("order") is not None:
+        if _order_is_nav(text):
+            context.user_data.pop("order", None)
+        else:
+            await order_answer(update, context, text)
+            return
+
     if is_glass_mode():
         return
 
     if text == SEARCH_BTN:
         await search_cmd(update, context)
+        return
+
+    if text == ORDER_BTN:
+        await auto_clean(update, context)
+        await order_start(context, chat_id)
         return
 
     parent_id = context.user_data.get("parent_id", 0)
@@ -566,6 +606,8 @@ def build_menu_inline_kb(parent_id, user_id, page=0):
             row = []
     if row:
         rows.append(row)
+    if parent_id == 0 and page == 0 and get_order_questions():
+        rows.insert(min(1, len(rows)), [InlineKeyboardButton(ORDER_BTN, callback_data="uorder")])
 
     if total_pages > 1:
         nav_row = []
@@ -642,12 +684,266 @@ async def glass_auto_clean(query, context):
             logger.exception("glass_auto_clean failed")
 
 
+import json as _json
+import html as _html
+
+ORDER_BTN = "📝 ثبت سفارش"
+ORDER_QUESTIONS_KEY = "order_questions"
+ORDER_DEFAULT_QUESTIONS = ["متراژ", "رنگ"]
+
+
+def _esc(x):
+    return _html.escape(str(x), quote=False)
+
+
+def get_order_questions():
+    raw = db.get_setting(ORDER_QUESTIONS_KEY)
+    if raw is None or raw == "":
+        return list(ORDER_DEFAULT_QUESTIONS)
+    try:
+        return [str(x) for x in _json.loads(raw) if str(x).strip()]
+    except Exception:
+        return list(ORDER_DEFAULT_QUESTIONS)
+
+
+def save_order_questions(qs):
+    db.set_setting(ORDER_QUESTIONS_KEY, _json.dumps(qs, ensure_ascii=False))
+
+
+def _order_is_nav(text):
+    if text in (SEARCH_BTN, CONTACT_BTN, BACK_HOME_BTN, BACK_UP_BTN, PREV_PAGE_BTN, NEXT_PAGE_BTN, ADMIN_BTN, ORDER_BTN):
+        return True
+    return bool(db.get_button_by_title_parent(strip_color(text), 0))
+
+
+async def _order_back_to_menu(context, chat_id, user_id):
+    if is_glass_mode():
+        context.user_data["parent_id"] = 0
+        context.user_data["menu_page"] = 0
+        kb, _p, _t = build_menu_inline_kb(0, user_id, 0)
+        await send_text(context, chat_id, get_main_menu_text(), reply_markup=kb)
+
+
+async def _order_ask(context, chat_id, i, qs):
+    kb = InlineKeyboardMarkup([[InlineKeyboardButton("❌ انصراف", callback_data="ordcancel")]])
+    await send_text(
+        context, chat_id,
+        f"📝 ثبت سفارش - سؤال {i + 1} از {len(qs)}\n\n<b>{_esc(qs[i])}</b>\n\nپاسخ خود را بنویسید:",
+        reply_markup=kb,
+    )
+
+
+async def order_start(context, chat_id):
+    qs = get_order_questions()
+    if not qs:
+        await send_text(context, chat_id, "❌ فرم سفارش هنوز تنظیم نشده است.")
+        return
+    context.user_data["order"] = {"q": qs, "a": []}
+    await _order_ask(context, chat_id, 0, qs)
+
+
+async def order_answer(update, context, text):
+    st = context.user_data.get("order")
+    chat_id = update.effective_chat.id
+    qs = st["q"]
+    st["a"].append(text[:500])
+    context.user_data["order"] = st
+    if len(st["a"]) < len(qs):
+        await _order_ask(context, chat_id, len(st["a"]), qs)
+        return
+    lines = [f"• <b>{_esc(q)}</b>: {_esc(a)}" for q, a in zip(qs, st["a"])]
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("✅ ارسال سفارش", callback_data="ordsend")],
+        [InlineKeyboardButton("❌ انصراف", callback_data="ordcancel")],
+    ])
+    await send_text(context, chat_id, "📋 خلاصه سفارش شما:\n\n" + "\n".join(lines) + "\n\nارسال شود؟", reply_markup=kb)
+
+
+async def order_submit(update, context, query):
+    st = context.user_data.pop("order", None)
+    user = update.effective_user
+    if not st or not st.get("q") or len(st.get("a", [])) < len(st["q"]):
+        await safe_edit(query, text="⚠️ این فرم منقضی شده است. دوباره «ثبت سفارش» را بزنید.", reply_markup=None)
+        return
+    answers = [[q, a] for q, a in zip(st["q"], st["a"])]
+    oid = db.add_order(user.id, user.username or "", user.full_name or "", _json.dumps(answers, ensure_ascii=False))
+    name = _esc(user.full_name or user.id)
+    uname = f" (@{_esc(user.username)})" if user.username else ""
+    lines = [f"• <b>{_esc(q)}</b>: {_esc(a)}" for q, a in answers]
+    text = (
+        f"🆕 <b>سفارش جدید #{oid}</b>\n\n"
+        f'👤 <a href="tg://user?id={user.id}">{name}</a>{uname}\n'
+        f"🆔 <code>{user.id}</code>\n\n" + "\n".join(lines)
+    )
+    for aid in ADMIN_IDS:
+        try:
+            await context.bot.send_message(aid, text, parse_mode=ParseMode.HTML)
+        except Exception as e:
+            logger.warning("order notify to %s failed: %s", aid, e)
+    await safe_edit(query, text="✅ سفارش شما ثبت شد. همکاران ما به‌زودی با شما تماس می‌گیرند.", reply_markup=None)
+    await _order_back_to_menu(context, query.message.chat_id, user.id)
+
+
+def _order_admin_home():
+    qs = get_order_questions()
+    rows = [[InlineKeyboardButton(f"{i + 1}. {q}", callback_data=f"admorderq_{i}")] for i, q in enumerate(qs)]
+    rows.append([InlineKeyboardButton("➕ افزودن سؤال", callback_data="admorderadd")])
+    rows.append([InlineKeyboardButton("📋 آخرین سفارش‌ها", callback_data="admorderlist")])
+    rows.append([InlineKeyboardButton("🔙 بازگشت", callback_data="admhome")])
+    text = "📝 فرم سفارش\n\nسؤال‌هایی که مشتری به ترتیب پاسخ می‌دهد:"
+    if not qs:
+        text += "\n\n⚠️ سؤالی تعریف نشده؛ دکمه «ثبت سفارش» برای مشتری نمایش داده نمی‌شود."
+    return text, InlineKeyboardMarkup(rows)
+
+
+def _order_q_card(i):
+    qs = get_order_questions()
+    if i < 0 or i >= len(qs):
+        return None
+    text = f"📝 سؤال {i + 1} از {len(qs)}:\n\n<b>{_esc(qs[i])}</b>"
+    rows = [
+        [InlineKeyboardButton("✏️ ویرایش", callback_data=f"admorderedit_{i}"),
+         InlineKeyboardButton("🗑 حذف", callback_data=f"admorderdel_{i}")],
+        [InlineKeyboardButton("⬆️", callback_data=f"admorderup_{i}"),
+         InlineKeyboardButton("⬇️", callback_data=f"admorderdn_{i}")],
+        [InlineKeyboardButton("🔙 بازگشت", callback_data="admorders")],
+    ]
+    return text, InlineKeyboardMarkup(rows)
+
+
+async def order_admin_cb(update, context, query, data):
+    if not is_admin(update.effective_user.id):
+        await query.answer("⛔ دسترسی ندارید.", show_alert=True)
+        return
+    try:
+        await query.answer()
+    except Exception:
+        pass
+    ud = context.user_data
+    ud.pop("adm_order_add", None)
+    ud.pop("adm_order_edit", None)
+
+    if data == "admorders":
+        text, kb = _order_admin_home()
+        await safe_edit(query, text=text, reply_markup=kb)
+        return
+
+    if data == "admorderlist":
+        rows = db.get_recent_orders(10)
+        if not rows:
+            text = "📋 هنوز سفارشی ثبت نشده است."
+        else:
+            parts = []
+            for oid, uid, uname, fname, ans, created in rows:
+                try:
+                    pairs = " | ".join(f"{_esc(q)}: {_esc(a)}" for q, a in _json.loads(ans))
+                except Exception:
+                    pairs = ""
+                parts.append(f"#{oid} - {_esc(fname)} - {str(created)[:16]}\n{pairs}")
+            text = "📋 آخرین سفارش‌ها:\n\n" + "\n\n".join(parts)
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton("🔙 بازگشت", callback_data="admorders")]])
+        await safe_edit(query, text=text[:3900], reply_markup=kb)
+        return
+
+    if data == "admorderadd":
+        ud["adm_order_add"] = True
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton("❌ انصراف", callback_data="admorders")]])
+        await safe_edit(query, text="➕ متن سؤال جدید را ارسال کنید (مثلاً: شماره تماس):", reply_markup=kb)
+        return
+
+    try:
+        i = int(data.split("_", 1)[1])
+    except Exception:
+        return
+    qs = get_order_questions()
+    if i < 0 or i >= len(qs):
+        text, kb = _order_admin_home()
+        await safe_edit(query, text="⚠️ این سؤال دیگر وجود ندارد.\n\n" + text, reply_markup=kb)
+        return
+
+    if data.startswith("admorderq_"):
+        text, kb = _order_q_card(i)
+        await safe_edit(query, text=text, reply_markup=kb)
+        return
+
+    if data.startswith("admorderedit_"):
+        ud["adm_order_edit"] = i
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton("❌ انصراف", callback_data=f"admorderq_{i}")]])
+        await safe_edit(query, text=f"✏️ متن جدید برای سؤال «{_esc(qs[i])}» را ارسال کنید:", reply_markup=kb)
+        return
+
+    if data.startswith("admorderup_") or data.startswith("admorderdn_"):
+        j = i - 1 if data.startswith("admorderup_") else i + 1
+        if 0 <= j < len(qs):
+            qs[i], qs[j] = qs[j], qs[i]
+            save_order_questions(qs)
+            i = j
+        text, kb = _order_q_card(i)
+        await safe_edit(query, text=text, reply_markup=kb)
+        return
+
+    if data.startswith("admorderdel_"):
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("✅ بله، حذف کن", callback_data=f"admorderdely_{i}")],
+            [InlineKeyboardButton("❌ انصراف", callback_data=f"admorderq_{i}")],
+        ])
+        await safe_edit(query, text=f"⚠️ سؤال «{_esc(qs[i])}» حذف شود؟", reply_markup=kb)
+        return
+
+    if data.startswith("admorderdely_"):
+        removed = qs.pop(i)
+        save_order_questions(qs)
+        text, kb = _order_admin_home()
+        await safe_edit(query, text=f"🗑 «{_esc(removed)}» حذف شد.\n\n" + text, reply_markup=kb)
+        return
+
+
+async def order_admin_text(update, context, text):
+    q = text.strip()[:100]
+    qs = get_order_questions()
+    if context.user_data.get("adm_order_add"):
+        context.user_data.pop("adm_order_add", None)
+        if q:
+            qs.append(q)
+            save_order_questions(qs)
+        note = "✅ سؤال اضافه شد."
+    else:
+        i = context.user_data.pop("adm_order_edit", None)
+        if q and i is not None and 0 <= i < len(qs):
+            qs[i] = q
+            save_order_questions(qs)
+            note = "✅ سؤال ویرایش شد."
+        else:
+            note = "⚠️ تغییری انجام نشد."
+    t, kb = _order_admin_home()
+    await reply_text(update, context, note + "\n\n" + t, reply_markup=kb)
+
+
 async def user_cb_dispatch(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
     data = query.data
     user_id = update.effective_user.id
     chat_id = query.message.chat_id
+
+    if not data.startswith(("uorder", "ordsend", "ordcancel")):
+        context.user_data.pop("order", None)
+
+    if data in ("uorder", "ordsend", "ordcancel"):
+        if data == "uorder":
+            await glass_auto_clean(query, context)
+            try:
+                await query.message.delete()
+            except Exception:
+                pass
+            await order_start(context, chat_id)
+        elif data == "ordcancel":
+            context.user_data.pop("order", None)
+            await safe_edit(query, text="❌ ثبت سفارش لغو شد.", reply_markup=None)
+            await _order_back_to_menu(context, chat_id, user_id)
+        else:
+            await order_submit(update, context, query)
+        return
 
     if data != "usearch":
         await glass_auto_clean(query, context)
@@ -741,6 +1037,7 @@ def admin_home_kb() -> InlineKeyboardMarkup:
     glass_label = "🪟 غیرفعال‌سازی حالت شیشه‌ای" if is_glass_mode() else "🪟 فعال‌سازی حالت شیشه‌ای"
     rows = [
         [InlineKeyboardButton("🌳 مدیریت منو", callback_data="admtree_0")],
+        [InlineKeyboardButton("📝 فرم سفارش", callback_data="admorders")],
         [InlineKeyboardButton(glass_label, callback_data="admtoggleglass")],
         [InlineKeyboardButton("🖼 آلبوم: روشن ✅ (برای خاموش کردن بزنید)" if is_album_mode() else "🖼 آلبوم: خاموش ❌ (برای روشن کردن بزنید)", callback_data="admtogglealbum")],
         [InlineKeyboardButton("🧹 پاکسازی خودکار: روشن ✅ (برای خاموش کردن بزنید)" if is_auto_clean() else "🧹 پاکسازی خودکار: خاموش ❌ (برای روشن کردن بزنید)", callback_data="admtoggleclean")],
@@ -817,6 +1114,10 @@ async def _show_file_list(query, button_id):
 async def admin_cb_dispatch(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     data = query.data
+
+    if data.startswith("admorder"):
+        await order_admin_cb(update, context, query, data)
+        return
 
     if data == "noop":
         await query.answer()
@@ -933,9 +1234,11 @@ async def admin_cb_dispatch(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if data.startswith("admdelfile_"):
         item_id = int(data.split("_", 1)[1])
+        _it = db.get_catalog_by_id(item_id)
+        back_cb = f"admfiles_{_it['button_id']}" if _it else "admhome"
         rows = [
             [InlineKeyboardButton("✅ بله، حذف کن", callback_data=f"admdelfileyes_{item_id}")],
-            [InlineKeyboardButton("❌ انصراف", callback_data="noop")],
+            [InlineKeyboardButton("❌ انصراف", callback_data=back_cb)],
         ]
         await safe_edit(query, text="⚠️ این مورد حذف شود؟", reply_markup=InlineKeyboardMarkup(rows))
         return
@@ -951,9 +1254,11 @@ async def admin_cb_dispatch(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if data.startswith("admdelbtn_"):
         button_id = int(data.split("_", 1)[1])
+        _bt = db.get_button(button_id)
+        back_cb = f"admtree_{_bt['parent_id']}" if _bt else "admhome"
         rows = [
             [InlineKeyboardButton("✅ بله، حذف کن", callback_data=f"admdelbtnyes_{button_id}")],
-            [InlineKeyboardButton("❌ انصراف", callback_data="noop")],
+            [InlineKeyboardButton("❌ انصراف", callback_data=back_cb)],
         ]
         await safe_edit(query, text="⚠️ این دکمه و تمام زیرمجموعه‌های آن حذف شود؟", reply_markup=InlineKeyboardMarkup(rows))
         return
@@ -971,10 +1276,12 @@ async def admin_cb_dispatch(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if data.startswith("admcolor_"):
         button_id = int(data.split("_", 1)[1])
+        _cb = db.get_button(button_id)
+        color_back = f"admtree_{_cb['parent_id']}" if _cb else "admhome"
         await safe_edit(
             query,
             text="🎨 رنگ مورد نظر را انتخاب کنید:",
-            reply_markup=color_picker_kb(f"admcolorset_{button_id}", "noop"),
+            reply_markup=color_picker_kb(f"admcolorset_{button_id}", color_back),
         )
         return
 
@@ -1127,19 +1434,19 @@ async def add_content_receive(update: Update, context: ContextTypes.DEFAULT_TYPE
 
     if message.photo:
         file_id = message.photo[-1].file_id
-        note = message.caption or ""
+        note = message.caption_html or ""
         db.add_catalog_file(button_id, file_id, None, note, "photo", media_group_id=message.media_group_id)
     elif message.video:
         file_id = message.video.file_id
-        note = message.caption or ""
+        note = message.caption_html or ""
         db.add_catalog_file(button_id, file_id, getattr(message.video, "file_name", None), note, "video", media_group_id=message.media_group_id)
     elif message.document:
         file_id = message.document.file_id
         file_name = message.document.file_name
-        note = message.caption or ""
+        note = message.caption_html or ""
         db.add_catalog_file(button_id, file_id, file_name, note, "document")
     elif message.text:
-        db.add_catalog_file(button_id, None, None, message.text.strip(), "text")
+        db.add_catalog_file(button_id, None, None, message.text_html.strip(), "text")
     else:
         await reply_text(update, context, "❌ نوع پیام پشتیبانی نمی‌شود. عکس، ویدیو، فایل یا متن ارسال کنید.")
         return ADD_CONTENT
@@ -1170,7 +1477,7 @@ async def prompt_contact(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def set_contact_receive(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    text = update.message.text.strip()
+    text = update.message.text_html.strip()
     db.set_setting(CONTACT_TEXT_KEY, text)
     log_admin_activity(update, "ویرایش متن تماس")
     await reply_text(update, context, "✅ متن تماس به‌روزرسانی شد.", reply_markup=admin_home_kb())
@@ -1207,7 +1514,7 @@ async def prompt_welcome(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def set_welcome_receive(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    text = update.message.text.strip()
+    text = update.message.text_html.strip()
     db.set_setting(WELCOME_TEXT_KEY, text)
     log_admin_activity(update, "ویرایش پیام خوش‌آمدگویی")
     await reply_text(update, context, f"✅ پیام خوش‌آمدگویی به‌روزرسانی شد.\n\nپیش‌نمایش:\n\n{text}", reply_markup=admin_home_kb())
@@ -1222,7 +1529,7 @@ async def prompt_menu_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def set_menu_text_receive(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    text = update.message.text.strip()
+    text = update.message.text_html.strip()
     db.set_setting(MAIN_MENU_TEXT_KEY, text)
     log_admin_activity(update, "ویرایش متن سربرگ منوی اصلی")
     await reply_text(update, context, "✅ متن سربرگ منوی اصلی به‌روزرسانی شد.", reply_markup=admin_home_kb())
@@ -1248,7 +1555,7 @@ async def set_submenu_text_receive(update: Update, context: ContextTypes.DEFAULT
         log_admin_activity(update, "ویرایش متن سربرگ زیرمنوها", "(حذف شد)")
         await reply_text(update, context, "✅ متن سربرگ زیرمنوها حذف شد (حالت نامرئی).", reply_markup=admin_home_kb())
     else:
-        db.set_setting(SUBMENU_TEXT_KEY, text)
+        db.set_setting(SUBMENU_TEXT_KEY, (update.message.text_html or text).strip())
         log_admin_activity(update, "ویرایش متن سربرگ زیرمنوها")
         await reply_text(update, context, "✅ متن سربرگ زیرمنوها به‌روزرسانی شد.", reply_markup=admin_home_kb())
     return ConversationHandler.END
@@ -1553,15 +1860,16 @@ async def save_edit_item(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await reply_text(update, context, "❌ این مورد دیگر وجود ندارد.")
         return ConversationHandler.END
     is_text = item["file_type"] == "text"
-    new_note = (update.message.text or "").strip()
+    new_note = (update.message.text_html or "").strip()
+    plain_len = len((update.message.text or "").strip())
     if new_note == "-" and not is_text:
         new_note = ""
     if is_text and not new_note:
         await reply_text(update, context, "❌ متن نمی‌تواند خالی باشد. دوباره ارسال کنید:")
         return EDIT_ITEM
     limit = 4096 if is_text else 1024
-    if len(new_note) > limit:
-        await reply_text(update, context, f"❌ متن {len(new_note)} کاراکتر است؛ حداکثر {limit} مجاز است. کوتاه‌تر ارسال کنید:")
+    if plain_len > limit:
+        await reply_text(update, context, f"❌ متن {plain_len} کاراکتر است؛ حداکثر {limit} مجاز است. کوتاه‌تر ارسال کنید:")
         return EDIT_ITEM
     db.update_catalog_note(item_id, new_note)
     context.user_data.pop("edit_item_id", None)
@@ -1691,9 +1999,10 @@ async def save_group_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.user_data.pop("gtext_button_id", None)
         await reply_text(update, context, "❌ این گروه دیگر وجود ندارد.")
         return ConversationHandler.END
-    txt = (update.message.text or "").strip()
-    if len(txt) > 4000:
-        await reply_text(update, context, f"❌ متن {len(txt)} کاراکتر است؛ حداکثر 4000 مجاز است. کوتاه‌تر ارسال کنید:")
+    txt = (update.message.text_html or "").strip()
+    plain_len = len((update.message.text or "").strip())
+    if plain_len > 4000:
+        await reply_text(update, context, f"❌ متن {plain_len} کاراکتر است؛ حداکثر 4000 مجاز است. کوتاه‌تر ارسال کنید:")
         return GROUP_TEXT
     if not txt:
         await reply_text(update, context, "❌ متن خالی است. دوباره ارسال کنید:")
@@ -1807,7 +2116,7 @@ def main():
     app.add_handler(CallbackQueryHandler(autoclean_toggle_cb, pattern=r"^admtoggleclean$"))
     app.add_handler(CallbackQueryHandler(
         admin_cb_dispatch,
-        pattern=r"^(admhome|admtoggleglass|admstats|admlog|admbackup|admresetmenu|admresetmenuyes|admtree_|admmoveup_|admmovedown_|admfiles_|admdelfile_|admdelfileyes_|admdelbtn_|admdelbtnyes_|admcolor_|admcolorset_|noop)"
+        pattern=r"^(admhome|admtoggleglass|admstats|admlog|admbackup|admresetmenu|admresetmenuyes|admtree_|admmoveup_|admmovedown_|admfiles_|admdelfile_|admdelfileyes_|admdelbtn_|admdelbtnyes_|admcolor_|admcolorset_|admorder|noop)"
     ))
     app.add_handler(CallbackQueryHandler(
         item_cb_dispatch,
@@ -1815,7 +2124,7 @@ def main():
     ))
     app.add_handler(CallbackQueryHandler(
         user_cb_dispatch,
-        pattern=r"^(ucat_\d+|uback_\d+|uhome|ucontact|usearch|umenu_\d+_\d+)$"
+        pattern=r"^(ucat_\d+|uback_\d+|uhome|ucontact|usearch|uorder|ordsend|ordcancel|umenu_\d+_\d+)$"
     ))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     app.add_error_handler(error_handler)

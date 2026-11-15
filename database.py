@@ -351,6 +351,40 @@ class Database:
             conn.commit()
             return new_id
 
+    def _ensure_orders(self, conn):
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS orders ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER, username TEXT, "
+            "full_name TEXT, answers TEXT, created_at TEXT DEFAULT CURRENT_TIMESTAMP)"
+        )
+        conn.commit()
+
+    def add_order(self, user_id, username, full_name, answers_json):
+        with self.conn() as conn:
+            self._ensure_orders(conn)
+            cur = conn.cursor()
+            cur.execute(
+                "INSERT INTO orders (user_id, username, full_name, answers) VALUES (?, ?, ?, ?)",
+                (user_id, username, full_name, answers_json),
+            )
+            new_id = cur.lastrowid
+            conn.commit()
+            return new_id
+
+    def get_recent_orders(self, limit=10):
+        with self.conn() as conn:
+            self._ensure_orders(conn)
+            cur = conn.cursor()
+            cur.execute(
+                "SELECT id, user_id, username, full_name, answers, created_at "
+                "FROM orders ORDER BY id DESC LIMIT ?",
+                (limit,),
+            )
+            out = []
+            for r in cur.fetchall():
+                out.append(list(r.values()) if isinstance(r, dict) else tuple(r))
+            return out
+
     def get_catalogs(self, button_id):
         with self.conn() as conn:
             cur = conn.cursor()
