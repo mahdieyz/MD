@@ -49,6 +49,19 @@ class Database:
         return any(row[1] == column for row in cur.fetchall())
 
     def init_db(self):
+        self._init_db_base()
+        with self.conn() as conn:
+            cur = conn.cursor()
+            for table, col, ddl in (
+                ("menu_buttons", "show_web", "INTEGER DEFAULT 0"),
+                ("menu_buttons", "title_en", "TEXT"),
+                ("catalogs", "note_en", "TEXT"),
+            ):
+                if self._table_exists(cur, table) and not self._column_exists(cur, table, col):
+                    cur.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
+            conn.commit()
+
+    def _init_db_base(self):
         with self.conn() as conn:
             cur = conn.cursor()
 
@@ -384,6 +397,34 @@ class Database:
             for r in cur.fetchall():
                 out.append(list(r.values()) if isinstance(r, dict) else tuple(r))
             return out
+
+    def get_web_info(self, button_id):
+        with self.conn() as conn:
+            r = conn.execute("SELECT show_web, title_en FROM menu_buttons WHERE id=?", (button_id,)).fetchone()
+            return (int(r[0] or 0), r[1] or "") if r else (0, "")
+
+    def toggle_button_web(self, button_id):
+        with self.conn() as conn:
+            r = conn.execute("SELECT show_web FROM menu_buttons WHERE id=?", (button_id,)).fetchone()
+            new = 0 if (r and r[0]) else 1
+            conn.execute("UPDATE menu_buttons SET show_web=? WHERE id=?", (new, button_id))
+            conn.commit()
+            return new
+
+    def set_button_title_en(self, button_id, title_en):
+        with self.conn() as conn:
+            conn.execute("UPDATE menu_buttons SET title_en=? WHERE id=?", (title_en, button_id))
+            conn.commit()
+
+    def get_catalog_note_en(self, catalog_id):
+        with self.conn() as conn:
+            r = conn.execute("SELECT note_en FROM catalogs WHERE id=?", (catalog_id,)).fetchone()
+            return (r[0] or "") if r else ""
+
+    def set_catalog_note_en(self, catalog_id, note_en):
+        with self.conn() as conn:
+            conn.execute("UPDATE catalogs SET note_en=? WHERE id=?", (note_en, catalog_id))
+            conn.commit()
 
     def get_catalogs(self, button_id):
         with self.conn() as conn:

@@ -476,6 +476,14 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await do_search(update, context, text)
         return
 
+    _wf = context.user_data.get("adm_web")
+    if _wf and is_admin(user_id):
+        if _time.time() - _wf[2] > 600:
+            context.user_data.pop("adm_web", None)
+        else:
+            await web_admin_text(update, context, _wf)
+            return
+
     if is_admin(user_id) and (context.user_data.get("adm_order_add") or context.user_data.get("adm_order_edit") is not None):
         await order_admin_text(update, context, text)
         return
@@ -919,6 +927,84 @@ async def order_admin_text(update, context, text):
     await reply_text(update, context, note + "\n\n" + t, reply_markup=kb)
 
 
+import time as _time
+
+
+async def web_admin_text(update, context, flag):
+    kind, target, _ts = flag
+    context.user_data.pop("adm_web", None)
+    msg = update.message
+    if kind == "title":
+        val = (msg.text or "").strip()[:60]
+        btn = db.get_button(target)
+        if not btn:
+            await reply_text(update, context, "❌ این گروه دیگر وجود ندارد.")
+            return
+        db.set_button_title_en(target, "" if val == "-" else val)
+        await reply_text(update, context, "✅ عنوان انگلیسی ذخیره شد.\n\n🌳 مدیریت منو:",
+                         reply_markup=build_tree_kb(btn["parent_id"]))
+        return
+    item = db.get_catalog_by_id(target)
+    if not item:
+        await reply_text(update, context, "❌ این مورد دیگر وجود ندارد.")
+        return
+    plain = (msg.text or "").strip()
+    limit = 4096 if item["file_type"] == "text" else 1024
+    if len(plain) > limit:
+        context.user_data["adm_web"] = (kind, target, _time.time())
+        await reply_text(update, context, f"❌ متن {len(plain)} کاراکتر است؛ حداکثر {limit}. کوتاه‌تر ارسال کنید:")
+        return
+    db.set_catalog_note_en(target, "" if plain == "-" else (msg.text_html or plain).strip())
+    text, kb = _item_card(target, "✅ کپشن انگلیسی ذخیره شد.\n\n")
+    await reply_text(update, context, text, reply_markup=kb)
+
+
+async def web_admin_cb(update, context, query, data):
+    if not is_admin(update.effective_user.id):
+        await query.answer("⛔ دسترسی ندارید.", show_alert=True)
+        return
+    try:
+        await query.answer()
+    except Exception:
+        pass
+    context.user_data.pop("adm_web", None)
+    try:
+        target = int(data.split("_", 1)[1])
+    except Exception:
+        return
+
+    if data.startswith("admwebx_"):
+        await safe_edit(query, text="🌳 مدیریت منو:", reply_markup=build_tree_kb(target))
+        return
+
+    if data.startswith("admweb_"):
+        btn = db.get_button(target)
+        if not btn:
+            return
+        db.toggle_button_web(target)
+        await safe_edit(query, text="🌳 مدیریت منو:", reply_markup=build_tree_kb(btn["parent_id"]))
+        return
+
+    if data.startswith("admtiten_"):
+        btn = db.get_button(target)
+        if not btn:
+            return
+        context.user_data["adm_web"] = ("title", target, _time.time())
+        cur = db.get_web_info(target)[1] or "(خالی)"
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton("❌ انصراف", callback_data=f"admwebx_{btn['parent_id']}")]])
+        await safe_edit(query, text=f"🇬🇧 عنوان انگلیسی فعلی: {cur}\n\nعنوان جدید را ارسال کنید (برای حذف: -):", reply_markup=kb, parse_mode=None)
+        return
+
+    if data.startswith("admnoteen_"):
+        item = db.get_catalog_by_id(target)
+        if not item:
+            return
+        context.user_data["adm_web"] = ("note", target, _time.time())
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton("❌ انصراف", callback_data=f"itmo_{target}")]])
+        await safe_edit(query, text="🇬🇧 کپشن/متن انگلیسی را ارسال کنید (فرمت‌دهی ذخیره می‌شود، برای حذف: -):", reply_markup=kb)
+        return
+
+
 async def user_cb_dispatch(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     await query.answer()
@@ -1072,6 +1158,11 @@ def build_tree_kb(parent_id: int) -> InlineKeyboardMarkup:
             InlineKeyboardButton("📄 محتوا", callback_data=f"admfiles_{item['id']}"),
         ])
         rows.append([InlineKeyboardButton(("📝✅ " if db.get_setting(f"group_text_{item['id']}") else "📝 ") + "سربرگ این گروه", callback_data=f"admgtext_{item['id']}")])
+        _wi = db.get_web_info(item["id"])
+        rows.append([
+            InlineKeyboardButton("🌐 وب: روشن ✅" if _wi[0] else "🌐 وب: خاموش ❌", callback_data=f"admweb_{item['id']}"),
+            InlineKeyboardButton(("🇬🇧 " + _wi[1]) if _wi[1] else "🇬🇧 عنوان انگلیسی", callback_data=f"admtiten_{item['id']}"),
+        ])
 
     rows.append([InlineKeyboardButton("➕ افزودن دکمه/گروه", callback_data=f"admaddbtn_{parent_id}")])
     rows.append([InlineKeyboardButton("➕ افزودن محتوا (متن/عکس/ویدیو/فایل)", callback_data=f"admaddcontent_{parent_id}")])
@@ -1114,6 +1205,10 @@ async def _show_file_list(query, button_id):
 async def admin_cb_dispatch(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     data = query.data
+
+    if data.startswith(("admweb", "admtiten_", "admnoteen_")):
+        await web_admin_cb(update, context, query, data)
+        return
 
     if data.startswith("admorder"):
         await order_admin_cb(update, context, query, data)
@@ -1714,6 +1809,7 @@ def _item_card(item_id, prefix=""):
         [InlineKeyboardButton("📂 انتقال", callback_data=f"itmpick_m_{item_id}_0"),
          InlineKeyboardButton("📋 کپی", callback_data=f"itmpick_c_{item_id}_0")],
         [InlineKeyboardButton("🗑️ حذف", callback_data=f"admdelfile_{item_id}")],
+        [InlineKeyboardButton(("🇬🇧✅ " if db.get_catalog_note_en(item_id) else "🇬🇧 ") + "کپشن انگلیسی", callback_data=f"admnoteen_{item_id}")],
         [InlineKeyboardButton("🔙 فهرست محتوا", callback_data=f"admfiles_{bid}")],
     ]
     return "\n".join(lines), InlineKeyboardMarkup(rows)
@@ -2116,7 +2212,7 @@ def main():
     app.add_handler(CallbackQueryHandler(autoclean_toggle_cb, pattern=r"^admtoggleclean$"))
     app.add_handler(CallbackQueryHandler(
         admin_cb_dispatch,
-        pattern=r"^(admhome|admtoggleglass|admstats|admlog|admbackup|admresetmenu|admresetmenuyes|admtree_|admmoveup_|admmovedown_|admfiles_|admdelfile_|admdelfileyes_|admdelbtn_|admdelbtnyes_|admcolor_|admcolorset_|admorder|noop)"
+        pattern=r"^(admhome|admtoggleglass|admstats|admlog|admbackup|admresetmenu|admresetmenuyes|admtree_|admmoveup_|admmovedown_|admfiles_|admdelfile_|admdelfileyes_|admdelbtn_|admdelbtnyes_|admcolor_|admcolorset_|admorder|admweb|admtiten_|admnoteen_|noop)"
     ))
     app.add_handler(CallbackQueryHandler(
         item_cb_dispatch,
