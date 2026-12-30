@@ -9,7 +9,6 @@ try:
 except ImportError:
     pass
 
-import database
 from bot import create_bot_app
 
 logging.basicConfig(
@@ -46,9 +45,6 @@ def run_health_server():
 
 
 if __name__ == "__main__":
-    logger.info("Initializing database at %s ...", database.DB_PATH)
-    database.init_db()
-
     logger.info("Starting health server thread...")
     threading.Thread(target=run_health_server, daemon=True).start()
 
