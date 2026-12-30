@@ -1,4 +1,5 @@
 import os
+import asyncio
 import logging
 import html
 from datetime import datetime
@@ -16,7 +17,7 @@ from telegram import (
     MenuButtonCommands,
 )
 from telegram.constants import ParseMode
-from telegram.error import BadRequest as _BadRequest
+from telegram.error import BadRequest as _BadRequest, RetryAfter
 from telegram import InputMediaPhoto, InputMediaVideo
 from telegram.ext import (
     Application,
@@ -428,7 +429,8 @@ async def enter_button(update: Update, context: ContextTypes.DEFAULT_TYPE, butto
 
 async def do_search(update: Update, context: ContextTypes.DEFAULT_TYPE, query_text: str):
     chat_id = update.effective_chat.id
-    buttons, contents = db.search(query_text)
+    query_text = query_text.strip()
+    buttons, contents = db.search(normalize_digits(query_text))
     seen_ids = set()
     rows = []
 
@@ -455,7 +457,7 @@ async def do_search(update: Update, context: ContextTypes.DEFAULT_TYPE, query_te
         await send_text(context, chat_id, "❌ نتیجه‌ای یافت نشد.")
         return
 
-    await send_text(context, chat_id, f"🔍 نتایج جستجو برای «{query_text}»:", reply_markup=InlineKeyboardMarkup(rows))
+    await send_text(context, chat_id, f"🔍 نتایج جستجو برای «{_esc(query_text)}»:", reply_markup=InlineKeyboardMarkup(rows))
 
 
 async def search_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1285,13 +1287,13 @@ async def admin_cb_dispatch(update: Update, context: ContextTypes.DEFAULT_TYPE):
             [InlineKeyboardButton("✅ بله، ریست کن", callback_data="admresetmenuyes")],
             [InlineKeyboardButton("❌ انصراف", callback_data="admhome")],
         ]
-        await safe_edit(query, text="⚠️ آیا مطمئن هستید؟ تمام منو و محتوا حذف خواهد شد.", reply_markup=InlineKeyboardMarkup(rows))
+        await safe_edit(query, text="⚠️ آیا مطمئن هستید؟ تمام منو و محتوا حذف و منوی پیش‌فرض بازگردانده می‌شود.", reply_markup=InlineKeyboardMarkup(rows))
         return
 
     if data == "admresetmenuyes":
         db.reset_menu()
         log_admin_activity(update, "ریست منو")
-        await safe_edit(query, text="✅ منو ریست شد.", reply_markup=admin_home_kb())
+        await safe_edit(query, text="✅ منو به حالت پیش‌فرض بازگشت.", reply_markup=admin_home_kb())
         return
 
     if data.startswith("admtree_"):
@@ -1675,8 +1677,22 @@ async def broadcast_receive(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 message_id=update.message.message_id,
             )
             sent += 1
+        except RetryAfter as e:
+            # Respect Telegram's flood limit, then retry this user once.
+            await asyncio.sleep(e.retry_after)
+            try:
+                await context.bot.copy_message(
+                    chat_id=u["user_id"],
+                    from_chat_id=update.effective_chat.id,
+                    message_id=update.message.message_id,
+                )
+                sent += 1
+            except Exception:
+                failed += 1
         except Exception:
             failed += 1
+        # Stay well under Telegram's ~30 msg/sec broadcast limit.
+        await asyncio.sleep(0.05)
 
     log_admin_activity(update, "پیام همگانی", f"ارسال موفق: {sent} | ناموفق: {failed}")
     await reply_text(update, context, f"✅ پیام همگانی ارسال شد.\nموفق: {sent}\nناموفق: {failed}", reply_markup=admin_home_kb())
@@ -2135,7 +2151,8 @@ async def post_init(application: Application):
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
-def main():
+def create_bot_app() -> Application:
+    """Build and configure the Application (handlers, persistence, post_init)."""
     persistence_path = os.path.join(os.path.dirname(DB_PATH) or ".", "bot_persistence.pickle")
     persistence = PicklePersistence(filepath=persistence_path)
 
@@ -2224,8 +2241,11 @@ def main():
     ))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     app.add_error_handler(error_handler)
+    return app
 
-    app.run_polling(drop_pending_updates=True)
+
+def main():
+    create_bot_app().run_polling(drop_pending_updates=True)
 
 
 if __name__ == "__main__":

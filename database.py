@@ -474,12 +474,14 @@ class Database:
             if not nb:
                 return None
             a, other = catalog_id, nb[0]
-            sel = "SELECT file_id, file_name, note, file_type, category_key, media_group_id FROM catalogs WHERE id = ?"
+            sel = ("SELECT file_id, file_name, note, file_type, category_key, media_group_id, note_en "
+                   "FROM catalogs WHERE id = ?")
             cur.execute(sel, (a,))
             ra = tuple(cur.fetchone())
             cur.execute(sel, (other,))
             rb = tuple(cur.fetchone())
-            upd = "UPDATE catalogs SET file_id = ?, file_name = ?, note = ?, file_type = ?, category_key = ?, media_group_id = ? WHERE id = ?"
+            upd = ("UPDATE catalogs SET file_id = ?, file_name = ?, note = ?, file_type = ?, "
+                   "category_key = ?, media_group_id = ?, note_en = ? WHERE id = ?")
             cur.execute(upd, rb + (a,))
             cur.execute(upd, ra + (other,))
             conn.commit()
@@ -489,14 +491,16 @@ class Database:
         with self.conn() as conn:
             cur = conn.cursor()
             cur.execute(
-                "SELECT file_id, file_name, note, file_type, category_key FROM catalogs WHERE id = ?",
+                "SELECT file_id, file_name, note, file_type, category_key, media_group_id, note_en "
+                "FROM catalogs WHERE id = ?",
                 (catalog_id,),
             )
             r = cur.fetchone()
             if not r:
                 return None
             cur.execute(
-                "INSERT INTO catalogs (button_id, file_id, file_name, note, file_type, category_key) VALUES (?, ?, ?, ?, ?, ?)",
+                "INSERT INTO catalogs (button_id, file_id, file_name, note, file_type, category_key, "
+                "media_group_id, note_en) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                 (dest_button_id,) + tuple(r),
             )
             new_id = cur.lastrowid
@@ -525,16 +529,19 @@ class Database:
     # Search
     # ------------------------------------------------------------------
     def search(self, query):
-        like = f"%{query}%"
+        # Escape LIKE wildcards so user input is matched literally.
+        escaped = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        like = f"%{escaped}%"
         with self.conn() as conn:
             cur = conn.cursor()
             cur.execute(
-                "SELECT * FROM menu_buttons WHERE title LIKE ? ORDER BY id LIMIT 30",
+                "SELECT * FROM menu_buttons WHERE title LIKE ? ESCAPE '\\' ORDER BY id LIMIT 30",
                 (like,),
             )
             buttons = cur.fetchall()
             cur.execute(
-                "SELECT * FROM catalogs WHERE note LIKE ? OR file_name LIKE ? ORDER BY id LIMIT 30",
+                "SELECT * FROM catalogs WHERE note LIKE ? ESCAPE '\\' OR file_name LIKE ? ESCAPE '\\' "
+                "ORDER BY id LIMIT 30",
                 (like, like),
             )
             contents = cur.fetchall()
